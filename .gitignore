@@ -13,6 +13,8 @@ __pycache__/
 cf_data.db
 test_run.db
 *.db-journal
+*.db-shm
+*.db-wal
 
 # Streamlit local config/secrets, if you ever add one
 .streamlit/secrets.toml
