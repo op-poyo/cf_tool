@@ -44,7 +44,7 @@ Launch the dashboard:
 python main.py
 ```
 
-This opens the Streamlit app in your browser. Type in a Codeforces handle and click **Load / Refresh**.
+This opens the Streamlit app in your browser. Type in a Codeforces handle and click **Load / Refresh**. The server listens only on the local machine by default. Don't expose it to other users: practice sessions and notes are selected by handle, not protected by authentication.
 
 You can also pass a handle directly so it loads automatically:
 
@@ -67,9 +67,9 @@ The **Load / Refresh** button in the dashboard itself always force-refreshes, re
 
 ### Caching
 
-- Global data (contest list, problemset) is refreshed at most once a day.
+- Global data (contest list, problemset) is refreshed daily unless a refresh is forced.
 - Per-user data (rating history, submissions) is refreshed at most once an hour, or immediately if you click **Load / Refresh**.
-- If a refresh fails (e.g. Codeforces is unreachable) and cached data already exists, the dashboard falls back to the cached data rather than failing outright.
+- If a refresh fails (e.g. Codeforces is unreachable) and cached data already exists, the dashboard warns and uses cached data. Unavailable contest problem lists don't block access to submissions, and refreshes retry those lists after a cooldown.
 
 ## What's in the dashboard
 
@@ -82,10 +82,11 @@ The **Load / Refresh** button in the dashboard itself always force-refreshes, re
 
 ## Development
 
-`scripts/test_run.py` runs the full processing pipeline against synthetic fixture data (`fixtures/generate_fixtures.py`) and prints the output of every function — useful for sanity-checking changes to the processing logic without needing a live Codeforces handle:
+`scripts/test_run.py` runs the processing pipeline against synthetic fixture data (`fixtures/generate_fixtures.py`), asserts key results, and prints the output. The unit tests also cover refresh failures, practice timers, and the Streamlit dashboard. Neither command needs live Codeforces data:
 
 ```bash
 python scripts/test_run.py
+python -m unittest discover -s tests
 ```
 
 ## Project layout
@@ -97,5 +98,6 @@ ingestion/            Codeforces API client, rate limiting/retry, sync logic
 db/                    SQLite schema and connection helpers
 processing/            Pure data-transform functions (weakness flagging, tag stats, recommendations, etc.)
 fixtures/              Synthetic data for local testing
-scripts/test_run.py    Manual pipeline smoke test
+scripts/test_run.py    Fixture-based pipeline smoke test
+tests/               Unit tests and Streamlit AppTest
 ```
