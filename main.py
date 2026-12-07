@@ -19,7 +19,7 @@ def main():
     args = parser.parse_args()
 
     app_path = Path(__file__).parent / "dashboard" / "app.py"
-    cmd = ["streamlit", "run", str(app_path)]
+    cmd = [sys.executable, "-m", "streamlit", "run", str(app_path), "--server.address", "127.0.0.1"]
 
     trailing = []
     if args.handle:
@@ -29,7 +29,7 @@ def main():
     if trailing:
         cmd += ["--"] + trailing
 
-    subprocess.run(cmd)
+    return subprocess.run(cmd).returncode
 
 
 if __name__ == "__main__":
