@@ -62,6 +62,20 @@ def mark_refreshed(conn: sqlite3.Connection, key: str, when: int | None = None) 
     )
 
 
+def bump_data_revision(conn: sqlite3.Connection, key: str) -> None:
+    conn.execute(
+        """INSERT INTO cache_meta (key, last_refreshed_at) VALUES (?, 1)
+           ON CONFLICT(key) DO UPDATE SET last_refreshed_at = last_refreshed_at + 1""",
+        (f"revision:{key}",),
+    )
+
+
+def submission_ids_for_handle_sql() -> str:
+    return """SELECT submission_id FROM submissions WHERE handle = ? COLLATE NOCASE
+              UNION
+              SELECT submission_id FROM submission_handles WHERE handle = ?"""
+
+
 def is_stale(conn: sqlite3.Connection, key: str, ttl_seconds: int) -> bool:
     """True if `key` has never been refreshed or is older than ttl_seconds."""
     last = get_last_refresh(conn, key)

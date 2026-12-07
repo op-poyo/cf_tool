@@ -9,8 +9,11 @@ import time
 import logging
 import sqlite3
 
-from db.database import get_last_refresh, mark_refreshed, is_stale
-from .client import CFClient, InvalidHandleError
+from db.database import (
+    bump_data_revision, get_connection, get_last_refresh, is_stale, mark_refreshed,
+    submission_ids_for_handle_sql,
+)
+from .client import APIRejection, CFClient
 from .rate_limiter import IngestionError
 
 logger = logging.getLogger(__name__)
@@ -46,9 +49,9 @@ def upsert_contests(conn: sqlite3.Connection, contests: list[dict]) -> None:
     )
 
 
-def upsert_problems_and_tags(conn: sqlite3.Connection, problems: list[dict]) -> None:
+def upsert_problems_and_tags(conn: sqlite3.Connection, problems: list[dict], *, partial: bool = False) -> None:
     now = int(time.time())
-    problem_rows, tag_rows = [], []
+    problem_rows, tag_rows, replace_tags = [], [], []
     for p in problems:
         contest_id, index = p.get("contestId"), p.get("index")
         if contest_id is None or index is None:
@@ -60,22 +63,29 @@ def upsert_problems_and_tags(conn: sqlite3.Connection, problems: list[dict]) -> 
                 "name": p.get("name"),
                 "rating": p.get("rating"),
                 "fetched_at": now,
+                "partial": partial,
             }
         )
-        for tag in p.get("tags", []):
+        tags = p.get("tags") or []
+        if tags or not partial:
+            replace_tags.append({"contest_id": contest_id, "problem_index": index})
+        for tag in tags:
             tag_rows.append({"contest_id": contest_id, "problem_index": index, "tag": tag})
 
     conn.executemany(
         """INSERT INTO problems (contest_id, problem_index, name, rating, fetched_at)
            VALUES (:contest_id, :problem_index, :name, :rating, :fetched_at)
            ON CONFLICT(contest_id, problem_index) DO UPDATE SET
-             name=excluded.name, rating=excluded.rating, fetched_at=excluded.fetched_at""",
+             name=COALESCE(excluded.name, problems.name),
+             rating=CASE WHEN :partial THEN COALESCE(excluded.rating, problems.rating)
+                         ELSE excluded.rating END,
+             fetched_at=excluded.fetched_at""",
         problem_rows,
     )
     # Simplest correct way to handle a problem's tag set changing: clear then reinsert.
     conn.executemany(
         "DELETE FROM problem_tags WHERE contest_id = :contest_id AND problem_index = :problem_index",
-        [{"contest_id": r["contest_id"], "problem_index": r["problem_index"]} for r in problem_rows],
+        replace_tags,
     )
     if tag_rows:
         conn.executemany(
@@ -83,6 +93,22 @@ def upsert_problems_and_tags(conn: sqlite3.Connection, problems: list[dict]) -> 
             "VALUES (:contest_id, :problem_index, :tag)",
             tag_rows,
         )
+
+
+def insert_embedded_problems(conn: sqlite3.Connection, problems: list[dict]) -> None:
+    now = int(time.time())
+    for problem in problems:
+        contest_id, index = problem["contestId"], problem["index"]
+        inserted = conn.execute(
+            """INSERT INTO problems (contest_id, problem_index, name, rating, fetched_at)
+               VALUES (?, ?, ?, ?, ?) ON CONFLICT(contest_id, problem_index) DO NOTHING""",
+            (contest_id, index, problem.get("name"), problem.get("rating"), now),
+        )
+        if inserted.rowcount:
+            conn.executemany(
+                "INSERT OR IGNORE INTO problem_tags (contest_id, problem_index, tag) VALUES (?, ?, ?)",
+                ((contest_id, index, tag) for tag in (problem.get("tags") or [])),
+            )
 
 
 def _extract_embedded_problems(submissions: list[dict]) -> list[dict]:
@@ -98,96 +124,48 @@ def _extract_embedded_problems(submissions: list[dict]) -> list[dict]:
         contest_id, index = p.get("contestId"), p.get("index")
         if contest_id is None or index is None:
             continue
-        seen[(contest_id, index)] = p
+        seen.setdefault((contest_id, index), p)
     return list(seen.values())
 
 
 def _backfill_missing_contest_problems(
-    conn: sqlite3.Connection,
+    connection,
     client: CFClient,
-    submissions: list[dict],
+    handle: str,
     progress_callback=None,
-) -> None:
-    """For every contest the user has ever submitted to, ensure the local
-    problems table has that contest's REAL, full problem list -- not just
-    whatever _extract_embedded_problems could infer from the user's own
-    attempts.
+) -> bool:
+    with connection() as conn:
+        missing = conn.execute(
+            f"""SELECT s.contest_id, retry.last_refreshed_at AS retry_at
+                FROM submissions s
+                LEFT JOIN cache_meta done ON done.key = 'contest_problems:' || s.contest_id
+                LEFT JOIN cache_meta retry ON retry.key = 'standings_retry:' || s.contest_id
+                WHERE s.submission_id IN ({submission_ids_for_handle_sql()})
+                    AND s.contest_id IS NOT NULL AND done.key IS NULL
+                GROUP BY s.contest_id, retry.last_refreshed_at
+                ORDER BY MAX(s.creation_time) DESC""",
+            (handle, handle),
+        ).fetchall()
+    retry_before = time.time() - GLOBAL_TTL_SECONDS
+    pending = [row["contest_id"] for row in missing if row["retry_at"] is None or row["retry_at"] < retry_before]
 
-    Earlier version of this only backfilled contests started in the last
-    7 days, on the assumption that anything older would already be
-    covered by the routine global problemset.problems sync -- that
-    assumption turned out to be wrong in practice: problemset.problems
-    can apparently omit a contest for longer than a week (possibly
-    indefinitely, for some contest types), so time-since-contest isn't a
-    reliable signal for "already complete." This checks completeness
-    directly instead: has this specific contest_id ever been backfilled
-    from an authoritative source (contest.standings, right here)? If
-    not, fetch it now and record that permanently via cache_meta, so it
-    is NEVER re-fetched for this contest again, no matter how many times
-    the user submits to it or how many future syncs happen -- a one-time
-    cost per contest, ever, rather than a recurring one. This also no
-    longer depends on the contests table already having this contest's
-    start_time, which the time-window version silently required.
-
-    CF only accepts contest.standings for a non-gym contest, as a
-    non-admin, with contestId and NO other parameters -- so each call
-    here downloads the full standings payload (every participant row),
-    not just the problems we want. Combined with the rate limiter's
-    ~1.75s floor between calls, backfilling a long submission history in
-    one go can take real minutes on a first sync -- deliberately
-    accepted here rather than capped: an earlier version capped this at
-    a fixed number of contests per sync to keep any single sync fast,
-    but that meant a large backlog only cleared a little at a time,
-    across many manual refreshes. Runs to completion in one pass instead
-    now. progress_callback(done, total), if given, lets the caller show
-    real progress during that -- essential now, not optional, given how
-    long this can run. Still ordered most-recent-contest-first (even
-    though nothing is held back anymore) so if a sync is interrupted
-    partway, whatever DID get backfilled is what the app's own weakness/
-    tag analysis actually looks at first (bounded to the most recent
-    MAX_RECENT_CONTESTS), not an arbitrary slice. Regardless, this is
-    only ever slow once per contest: everything it touches is
-    permanently marked via cache_meta, so it's never re-fetched again --
-    after this first catch-up, every future sync is back to the small,
-    fast case of just whatever's newly appeared since last time."""
-    contest_ids = {
-        s.get("problem", {}).get("contestId")
-        for s in submissions
-        if s.get("problem", {}).get("contestId") is not None
-    }
-    needs_backfill = [
-        cid for cid in contest_ids
-        if get_last_refresh(conn, f"contest_problems:{cid}") is None
-    ]
-
-    # Most recent submission per contest, as a recency proxy -- cheaper
-    # than joining against the contests table, and correct for the same
-    # reason: a contest we just submitted to is a contest we care about
-    # getting right first.
-    last_submitted_at: dict[int, int] = {}
-    for s in submissions:
-        cid = s.get("problem", {}).get("contestId")
-        t = s.get("creationTimeSeconds")
-        if cid is None or t is None:
-            continue
-        if cid not in last_submitted_at or t > last_submitted_at[cid]:
-            last_submitted_at[cid] = t
-
-    to_backfill = sorted(needs_backfill, key=lambda cid: last_submitted_at.get(cid, 0), reverse=True)
-
-    total = len(to_backfill)
-    for i, contest_id in enumerate(to_backfill, start=1):
-        cache_key = f"contest_problems:{contest_id}"
+    complete = len(pending) == len(missing)
+    for i, contest_id in enumerate(pending, start=1):
         try:
             problems = client.get_contest_problems(contest_id)
-            upsert_problems_and_tags(conn, problems)
-            mark_refreshed(conn, cache_key)
-        except IngestionError as exc:
-            logger.warning(
-                "Couldn't backfill full problem list for contest %s: %s", contest_id, exc
-            )
+        except (IngestionError, APIRejection) as exc:
+            logger.warning("Couldn't backfill problem list for contest %s: %s", contest_id, exc)
+            complete = False
+            with connection() as conn:
+                mark_refreshed(conn, f"standings_retry:{contest_id}")
+        else:
+            with connection() as conn:
+                upsert_problems_and_tags(conn, problems, partial=True)
+                mark_refreshed(conn, f"contest_problems:{contest_id}")
+                bump_data_revision(conn, "shared")
         if progress_callback is not None:
-            progress_callback(i, total)
+            progress_callback(i, len(pending))
+    return complete
 
 
 def upsert_user_info(conn: sqlite3.Connection, handle: str, rating: int | None) -> None:
@@ -224,9 +202,10 @@ def upsert_rating_history(conn: sqlite3.Connection, handle: str, rating_changes:
 
 
 def upsert_submissions(conn: sqlite3.Connection, handle: str, submissions: list[dict]) -> None:
+    handle = handle.lower()
     rows = []
     for s in submissions:
-        problem = s.get("problem", {})
+        problem = s.get("problem") or {}
         rows.append(
             {
                 "submission_id": s["id"],
@@ -244,84 +223,96 @@ def upsert_submissions(conn: sqlite3.Connection, handle: str, submissions: list[
            ON CONFLICT(submission_id) DO UPDATE SET verdict=excluded.verdict""",
         rows,
     )
+    conn.executemany(
+        "INSERT OR IGNORE INTO submission_handles (handle, submission_id) VALUES (?, ?)",
+        ((handle, row["submission_id"]) for row in rows),
+    )
 
 
 # -- orchestration --------------------------------------------------------
 
-def sync_global_data(conn: sqlite3.Connection, client: CFClient, force: bool = False) -> None:
-    """Refreshes contest.list and problemset.problems if stale. On a
-    transient failure, logs and keeps whatever is already cached rather
-    than raising -- global data changing slowly means stale-by-a-day data
-    is a fine degraded state."""
-    if force or is_stale(conn, "global:contest_list", GLOBAL_TTL_SECONDS):
-        try:
-            contests = client.get_contest_list()
-            upsert_contests(conn, contests)
-            mark_refreshed(conn, "global:contest_list")
-        except IngestionError as exc:
-            logger.warning("Couldn't refresh contest list, keeping cached data: %s", exc)
+def sync_global_data(client: CFClient, force: bool = False, *, connection=get_connection) -> bool:
+    """Refresh stale global snapshots. Return whether both are available and fresh."""
+    with connection() as conn:
+        refresh_contests = force or is_stale(conn, "global:contest_list", GLOBAL_TTL_SECONDS)
+        refresh_problems = force or is_stale(conn, "global:problemset", GLOBAL_TTL_SECONDS)
 
-    if force or is_stale(conn, "global:problemset", GLOBAL_TTL_SECONDS):
+    fresh = True
+    for key, refresh, fetch, save in (
+        ("global:contest_list", refresh_contests, client.get_contest_list, upsert_contests),
+        ("global:problemset", refresh_problems, lambda: client.get_problemset_problems()["problems"],
+         upsert_problems_and_tags),
+    ):
+        if not refresh:
+            continue
         try:
-            result = client.get_problemset_problems()
-            upsert_problems_and_tags(conn, result["problems"])
-            mark_refreshed(conn, "global:problemset")
-        except IngestionError as exc:
-            logger.warning("Couldn't refresh problemset, keeping cached data: %s", exc)
+            data = fetch()
+        except (IngestionError, APIRejection) as exc:
+            logger.warning("Couldn't refresh %s, keeping cached data: %s", key, exc)
+            fresh = False
+        else:
+            with connection() as conn:
+                save(conn, data)
+                mark_refreshed(conn, key)
+                bump_data_revision(conn, "shared")
+    return fresh
 
 
 def sync_user_data(
-    conn: sqlite3.Connection,
     client: CFClient,
     handle: str,
     force: bool = False,
     backfill_progress_callback=None,
-) -> None:
-    """Refreshes a user's data if stale.
-
-    Raises InvalidHandleError if the handle doesn't exist -- the caller
-    (CLI layer) is expected to catch this and reprompt for a username.
-
-    On a transient API failure: falls back silently to existing cached
-    data if there is any; if there's no cache at all (first-ever sync for
-    this handle), re-raises so the caller can show a "couldn't reach
-    Codeforces" message rather than an empty dashboard.
-    """
+    *,
+    connection=get_connection,
+) -> tuple[bool, bool]:
+    """Return (fresh user data, complete contest backfill)."""
+    handle = handle.lower()
     cache_key = f"user:{handle}"
-    if not force and not is_stale(conn, cache_key, USER_TTL_SECONDS):
-        return
-
-    info = client.get_user_info(handle)  # InvalidHandleError propagates uncaught -- that's intentional
+    with connection() as conn:
+        last_refresh = conn.execute(
+            "SELECT MAX(last_refreshed_at) FROM cache_meta WHERE key = ? COLLATE NOCASE",
+            (cache_key,),
+        ).fetchone()[0]
+    if not force and last_refresh is not None and time.time() - last_refresh <= USER_TTL_SECONDS:
+        return True, _backfill_missing_contest_problems(
+            connection, client, handle, progress_callback=backfill_progress_callback
+        )
 
     try:
+        info = client.get_user_info(handle)
         rating_changes = client.get_user_rating(handle)
         submissions = client.get_user_status(handle)
-    except IngestionError as exc:
-        if get_last_refresh(conn, cache_key) is not None:
-            logger.warning("Couldn't refresh data for %s, using cached data: %s", handle, exc)
-            return
-        raise
+    except (IngestionError, APIRejection) as exc:
+        if last_refresh is None:
+            raise IngestionError(f"Couldn't refresh user data: {exc}") from exc
+        logger.warning("Couldn't refresh data for %s, using cached data: %s", handle, exc)
+        return False, True
 
-    upsert_user_info(conn, handle, info.get("rating"))
-    upsert_rating_history(conn, handle, rating_changes)
+    with connection() as conn:
+        upsert_user_info(conn, handle, info.get("rating"))
+        upsert_rating_history(conn, handle, rating_changes)
+        insert_embedded_problems(conn, _extract_embedded_problems(submissions))
+        upsert_submissions(conn, handle, submissions)
+        mark_refreshed(conn, cache_key)
+        bump_data_revision(conn, "shared")
 
-    embedded_problems = _extract_embedded_problems(submissions)
-    if embedded_problems:
-        upsert_problems_and_tags(conn, embedded_problems)
-    _backfill_missing_contest_problems(
-        conn, client, submissions, progress_callback=backfill_progress_callback
+    complete = _backfill_missing_contest_problems(
+        connection, client, handle, progress_callback=backfill_progress_callback
     )
-    upsert_submissions(conn, handle, submissions)
-    mark_refreshed(conn, cache_key)
+    return True, complete
 
 
 def sync_all(
-    conn: sqlite3.Connection,
     client: CFClient,
     handle: str,
     force: bool = False,
     backfill_progress_callback=None,
+    *,
+    connection=get_connection,
 ) -> None:
-    """Convenience entry point: refresh global data, then user data."""
-    sync_global_data(conn, client, force=force)
-    sync_user_data(conn, client, handle, force=force, backfill_progress_callback=backfill_progress_callback)
+    sync_global_data(client, force=force, connection=connection)
+    sync_user_data(
+        client, handle, force=force, backfill_progress_callback=backfill_progress_callback,
+        connection=connection,
+    )
