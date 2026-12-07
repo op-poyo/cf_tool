@@ -1,4 +1,4 @@
-"""Function 4: one stacked bar per tag.
+"""Strong and weak tag analytics.
 
   green = every solved problem with that tag (all-time, any contest),
           weighted by solve_weight -- solving ABOVE your level counts
@@ -9,12 +9,12 @@
         never solved. No recency or contest-participation restriction --
         an upsolve attempt you never finished still counts.
     (b) not solved, in one of the last N contests the user actually
-        participated in, and within Function 1's +400 fairness range.
+        participated in, and within weakness flagging's +400 fairness range.
         This reuses flag_weak_problems but scoped to participated
         contests only -- NOT every finished contest CF has ever run,
         which would sweep in problems from contests the user never
         even entered. This scoping must match whatever the caller uses
-        for Function 1's own "recent contests" window.
+        for weakness flagging's own "recent contests" window.
 
 Red uses fail_weight, the MIRROR of solve_weight: failing something well
 BELOW your level counts for more than failing something well above it --
@@ -24,12 +24,12 @@ weighted in opposite directions.
 
 Green has no upper eligibility gate (any solve counts). Part (a) of red
 has no eligibility gate either -- the user already engaged with the
-problem, so no fairness judgment is needed. Part (b) keeps Function 1's
+problem, so no fairness judgment is needed. Part (b) keeps weakness flagging's
 +400 gate, since that's specifically about "should you have been
 expected to solve this."
 
 Weighting uses the user's CURRENT rating (a present-day strength
-snapshot), whereas Function 1's eligibility gate uses the user's rating
+snapshot), whereas weakness flagging's eligibility gate uses the user's rating
 AT THE TIME of each contest (fairness about what they could have been
 expected to solve then). Two different rating references for two
 different purposes.
@@ -44,7 +44,7 @@ so "what counts as solved/failed" can never drift between the two views.
 import pandas as pd
 
 from .derivations import solve_weight, fail_weight
-from .function1 import flag_weak_problems
+from .weak_problems import flag_weak_problems
 
 
 def _identify_components(
@@ -83,7 +83,7 @@ def _identify_components(
     au_tagged = attempted_unsolved.merge(problem_tags_df, on=["contest_id", "problem_index"], how="left")
 
     # -- red, part (b): not solved in a recent PARTICIPATED contest, ------
-    #    within Function 1's +400 fairness range
+    #    within weakness flagging's +400 fairness range
     flagged = flag_weak_problems(
         recent_participated_contest_ids,
         problems_df,
@@ -127,7 +127,7 @@ def strong_weak_tag_ranking(
     """Weighted view: one row per tag, green_weight / red_weight.
 
     `recent_participated_contest_ids` should be the SAME list the caller
-    passes to Function 1 -- the last N contests the user actually
+    passes to weakness flagging -- the last N contests the user actually
     participated in.
     """
     solved_tagged, red_tagged = _identify_components(

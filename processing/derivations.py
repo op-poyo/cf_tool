@@ -98,7 +98,7 @@ def solve_weight(
     w_max: float = SIGMOID_W_MAX,
     k: float = SIGMOID_K,
 ) -> float:
-    """Sigmoid weight for a SOLVED problem (Function 4's green side).
+    """Sigmoid weight for a SOLVED problem (tag strength analytics's green side).
     Problems well below the user's rating approach w_min; problems well
     above approach w_max; the user's own rating sits at the midpoint.
     Solving something above your level is more impressive than solving
@@ -115,7 +115,7 @@ def fail_weight(
     w_max: float = SIGMOID_W_MAX,
     k: float = SIGMOID_K,
 ) -> float:
-    """Sigmoid weight for a FAILED problem (Function 4's red side) --
+    """Sigmoid weight for a FAILED problem (tag strength analytics's red side) --
     the mirror image of solve_weight. Failing something well BELOW the
     user's rating approaches w_max (a strong weak-spot signal); failing
     something well above approaches w_min (unsurprising, barely counts).

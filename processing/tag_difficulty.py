@@ -1,4 +1,4 @@
-"""Function 3 Chart B: for a toggled set of tags, bucket the user's
+"""For a toggled set of tags, bucket the user's
 problems by elo (100pt buckets, open-ended at both ends), with a
 SEPARATE bar per (bucket, tag) pair -- e.g. bucket 800 shows one bar
 for 'greedy' and a distinct one for 'constructive' side by side, rather
@@ -9,14 +9,14 @@ Each bar is internally stacked by FOUR categories:
   - later_attempt       : solved, but took 2+ submissions (3rd, 4th... all
                            roll into this same bucket, per spec)
   - unsolved             : attempted at least once, never solved
-  - should_have_solved   : NEVER attempted, but within Function 1's +400
+  - should_have_solved   : NEVER attempted, but within weakness flagging's +400
                             fairness range in one of the last N contests
                             the user actually participated in
 
 The 4th category exists to close a real gap: without it, a genuine
 weakness (a problem you should've solved but never even tried) is
-invisible in this attempted-only chart -- it only shows up in Function 1
-and Function 4. Reuses flag_weak_problems (Function 1's own logic) so
+invisible in this attempted-only chart -- it only shows up in weakness flagging
+and tag strength analytics. Reuses flag_weak_problems (weakness flagging's own logic) so
 the definition can never drift between the two.
 
 `tags` is a union filter: a problem tagged with 2+ of the selected tags
@@ -26,7 +26,7 @@ appears in EACH of those tags' breakdowns (once per tag), not merged.
 import pandas as pd
 
 from .derivations import compute_attempt_numbers
-from .function1 import flag_weak_problems
+from .weak_problems import flag_weak_problems
 
 BUCKET_WIDTH = 100
 
@@ -95,7 +95,7 @@ def tag_elo_breakdown(
 
             attempted_rows.append({"bucket": bucket, "tag": tag, "category": category})
 
-    # -- should_have_solved: never attempted, but Function 1 flags it -----
+    # -- should_have_solved: never attempted, but weakness flagging flags it -----
     should_have_rows = []
     flagged = flag_weak_problems(
         recent_participated_contest_ids,

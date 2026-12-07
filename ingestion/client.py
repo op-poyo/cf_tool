@@ -19,13 +19,17 @@ class InvalidHandleError(Exception):
     """Raised when CF reports the handle doesn't exist / user not found."""
 
 
+class APIRejection(Exception):
+    """The upstream API rejected a request that should not be retried immediately."""
+
+
 class CFClient:
     def __init__(self):
         self._limiter = RateLimiter()
 
     # -- low-level request plumbing ------------------------------------
 
-    def _get(self, method: str, params: dict | None = None) -> dict:
+    def _get(self, method: str, params: dict | None = None) -> list | dict:
         def do_request():
             self._limiter.wait()
             try:
@@ -38,15 +42,33 @@ class CFClient:
             if resp.status_code == 429 or resp.status_code >= 500:
                 raise TransientAPIError(f"HTTP {resp.status_code}")
 
-            data = resp.json()
+            try:
+                data = resp.json()
+            except ValueError as exc:
+                raise TransientAPIError("Codeforces returned invalid JSON") from exc
+            if not isinstance(data, dict) or "status" not in data:
+                raise TransientAPIError("Codeforces returned an invalid API response")
             if data.get("status") != "OK":
-                comment = data.get("comment", "")
-                if "not found" in comment.lower():
+                comment = str(data.get("comment", ""))
+                lower_comment = comment.lower()
+                if method.startswith("user.") and "not found" in lower_comment and (
+                    method == "user.info" or "handle" in lower_comment
+                ):
                     raise InvalidHandleError(comment)
-                # Other CF-side errors (bad params etc.) aren't retryable.
-                raise ValueError(f"CF API error for {method}: {comment}")
+                if "call limit" in lower_comment:
+                    raise TransientAPIError(comment)
+                raise APIRejection(f"CF API error for {method}: {comment}")
 
-            return data["result"]
+            result = data.get("result")
+            if method in ("contest.standings", "problemset.problems"):
+                rows = result.get("problems") if isinstance(result, dict) else None
+            else:
+                rows = result
+            if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+                raise TransientAPIError(f"Codeforces returned an invalid result for {method}")
+            if method == "user.info" and not rows:
+                raise TransientAPIError("Codeforces returned no user information")
+            return result
 
         return call_with_retry(do_request)
 
@@ -106,6 +128,8 @@ class CFClient:
         just discard 'rows' and keep 'problems'."""
         result = self._get("contest.standings", {"contestId": contest_id})
         problems = result["problems"]
+        if not problems:
+            raise APIRejection(f"No problems in standings for contest {contest_id}")
         for p in problems:
             p["contestId"] = contest_id  # contest.standings problems omit this; upsert needs it
         return problems

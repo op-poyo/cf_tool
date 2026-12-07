@@ -8,12 +8,9 @@ interaction. Without caching, that means re-querying SQLite and
 recomputing every function from scratch on every slider nudge or
 checkbox click -- even ones that have nothing to do with what changed.
 The pattern used throughout: `_load_dataframes_cached` is keyed on
-(handle, sync_marker) where sync_marker combines the user's own
-last_synced_at with the two global data freshness markers (contest
-list, problemset) -- see get_cache_marker() for why the global markers
-matter separately, not just the user's own timestamp. So it only
-actually re-hits SQLite when a real sync happens, never on a UI
-interaction. Every other cached function below re-derives its inputs from that same cached loader
+(handle, sync_marker), where sync_marker advances when a snapshot or
+backfill commits. It avoids reloading data on routine UI interactions.
+Every other cached function below re-derives its inputs from that same cached loader
 (cheap, itself a cache hit) rather than taking large DataFrames
 directly as cache-key parameters -- this keeps each cache key to small
 hashable scalars/tuples instead of forcing Streamlit to hash the full
@@ -38,16 +35,16 @@ import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 
-from db.database import init_db, get_connection, get_last_refresh
+from db.database import init_db, get_connection, get_last_refresh, submission_ids_for_handle_sql
 from db import sessions as sessions_db
 from ingestion.client import CFClient, InvalidHandleError
 from ingestion.rate_limiter import IngestionError
 from ingestion.sync import sync_global_data, sync_user_data
 from processing.derivations import SIGMOID_W_MIN, SIGMOID_W_MAX, SIGMOID_K, participated_contest_ids
-from processing.function2 import suggest_virtual_contests
-from processing.function3a import solved_count_by_tag
-from processing.function3b import tag_elo_breakdown
-from processing.function4 import strong_weak_tag_ranking, strong_weak_tag_counts
+from processing.virtual_contests import suggest_virtual_contests
+from processing.tag_solves import solved_count_by_tag
+from processing.tag_difficulty import tag_elo_breakdown
+from processing.tag_strength import strong_weak_tag_ranking, strong_weak_tag_counts
 from processing.recommendations import recommended_problems, problemset_browse_url
 from processing.tag_bands import tag_counts_by_band, tier_for_rating, RANK_TIERS
 from processing.contest_history import contest_history
@@ -57,8 +54,8 @@ logger = logging.getLogger(__name__)
 
 st.set_page_config(page_title="CF Analytics", layout="wide")
 
-# Fixed window for all "recent contests" weakness-scanning logic (Function 4's
-# not-done-in-contest component, Function 3B's should_have_solved category,
+# Fixed window for all "recent contests" weakness-scanning logic (tag strength's
+# not-done-in-contest component, the tag breakdown's should_have_solved category,
 # that same component in recommendations). NOT applied to the contest history
 # table, which is deliberately all-time.
 MAX_RECENT_CONTESTS = 20
@@ -94,15 +91,24 @@ def parse_cli_args():
 
 def load_dataframes(handle: str):
     with get_connection() as conn:
+        conn.execute("BEGIN")
         contests_df = pd.read_sql_query("SELECT * FROM contests", conn)
         problems_df = pd.read_sql_query("SELECT * FROM problems", conn)
         tags_df = pd.read_sql_query("SELECT * FROM problem_tags", conn)
-        submissions_df = pd.read_sql_query("SELECT * FROM submissions", conn)
-        rating_hist_df = pd.read_sql_query(
-            "SELECT * FROM user_rating_history WHERE handle = ?", conn, params=(handle,)
+        submissions_df = pd.read_sql_query(
+            f"""SELECT submission_id, ? AS handle, contest_id, problem_index, verdict, creation_time
+                FROM submissions WHERE submission_id IN ({submission_ids_for_handle_sql()})""",
+            conn, params=(handle, handle, handle),
         )
+        rating_hist_df = pd.read_sql_query(
+            """SELECT * FROM user_rating_history WHERE handle = ? COLLATE NOCASE
+               ORDER BY (handle = ?) DESC, handle""",
+            conn, params=(handle, handle),
+        ).drop_duplicates(subset="contest_id")
         user_row = pd.read_sql_query(
-            "SELECT * FROM users WHERE handle = ?", conn, params=(handle,)
+            """SELECT * FROM users WHERE handle = ? COLLATE NOCASE
+               ORDER BY last_synced_at DESC, (handle = ?) DESC LIMIT 1""",
+            conn, params=(handle, handle),
         )
     return contests_df, problems_df, tags_df, submissions_df, rating_hist_df, user_row
 
@@ -119,33 +125,17 @@ def to_raw_rating_changes(rating_hist_df: pd.DataFrame) -> list[dict]:
     ]
 
 
-def get_cache_marker(handle: str) -> tuple:
-    """Cache-busting key for everything below -- combines the user's own
-    last_synced_at with the two GLOBAL freshness markers (contest list,
-    problemset). These matter separately: sync_user_data can return early
-    without bumping the user's own timestamp (its hourly TTL not yet
-    expired) even in a run where sync_global_data just wrote fresh
-    contest/problem data on ITS OWN daily TTL. Keying the cache on the
-    user timestamp alone meant that fresh global data could silently sit
-    unused until the user's own cache also happened to expire. Always
-    uncached -- these are cheap single-row lookups, and their whole job
-    is to catch changes, so caching them would defeat the purpose."""
+def get_cache_marker() -> int:
     with get_connection() as conn:
-        row = conn.execute(
-            "SELECT last_synced_at FROM users WHERE handle = ?", (handle,)
-        ).fetchone()
-        user_marker = int(row["last_synced_at"]) if row and row["last_synced_at"] is not None else 0
-        contest_marker = get_last_refresh(conn, "global:contest_list") or 0
-        problemset_marker = get_last_refresh(conn, "global:problemset") or 0
-    return (user_marker, int(contest_marker), int(problemset_marker))
+        return get_last_refresh(conn, "revision:shared") or 0
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, max_entries=8)
 def _load_dataframes_cached(handle: str, sync_marker: int):
     return load_dataframes(handle)
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, max_entries=64)
 def _compute_participation(handle: str, sync_marker: int):
     """Contests the user participated in (see participated_contest_ids --
     excludes later upsolves), sorted most-recent-first. Also returns
@@ -166,24 +156,24 @@ def _compute_participation(handle: str, sync_marker: int):
     return participated_sorted, contest_start_times, rating_changes
 
 
-@st.cache_data(show_spinner=False)
-def _compute_function2(handle: str, sync_marker: int, current_rating: int):
+@st.cache_data(show_spinner=False, max_entries=64)
+def _compute_virtual_contests(handle: str, sync_marker: int, current_rating: int):
     contests_df, problems_df, tags_df, submissions_df, rating_hist_df, user_row = (
         _load_dataframes_cached(handle, sync_marker)
     )
     return suggest_virtual_contests(contests_df, problems_df, submissions_df, handle, current_rating)
 
 
-@st.cache_data(show_spinner=False)
-def _compute_function3a(handle: str, sync_marker: int):
+@st.cache_data(show_spinner=False, max_entries=64)
+def _compute_tag_solves(handle: str, sync_marker: int):
     contests_df, problems_df, tags_df, submissions_df, rating_hist_df, user_row = (
         _load_dataframes_cached(handle, sync_marker)
     )
     return solved_count_by_tag(submissions_df, tags_df, handle)
 
 
-@st.cache_data(show_spinner=False)
-def _compute_function3b(handle: str, sync_marker: int, selected_tags: tuple, recent_ids: tuple):
+@st.cache_data(show_spinner=False, max_entries=64)
+def _compute_tag_difficulty(handle: str, sync_marker: int, selected_tags: tuple, recent_ids: tuple):
     contests_df, problems_df, tags_df, submissions_df, rating_hist_df, user_row = (
         _load_dataframes_cached(handle, sync_marker)
     )
@@ -194,8 +184,8 @@ def _compute_function3b(handle: str, sync_marker: int, selected_tags: tuple, rec
     )
 
 
-@st.cache_data(show_spinner=False)
-def _compute_function4(handle: str, sync_marker: int, recent_ids: tuple, current_rating: int):
+@st.cache_data(show_spinner=False, max_entries=64)
+def _compute_tag_strength(handle: str, sync_marker: int, recent_ids: tuple, current_rating: int):
     contests_df, problems_df, tags_df, submissions_df, rating_hist_df, user_row = (
         _load_dataframes_cached(handle, sync_marker)
     )
@@ -212,7 +202,7 @@ def _compute_function4(handle: str, sync_marker: int, recent_ids: tuple, current
     return ranking, raw_counts
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, max_entries=64)
 def _compute_total_solved(handle: str, sync_marker: int) -> int:
     """Distinct (contest_id, problem_index) pairs the handle has an OK
     verdict on -- a problem solved via multiple submissions, or one that
@@ -227,7 +217,7 @@ def _compute_total_solved(handle: str, sync_marker: int) -> int:
     return int(solved[["contest_id", "problem_index"]].drop_duplicates().shape[0])
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, max_entries=64)
 def _compute_recommendations(handle: str, sync_marker: int, recent_ids: tuple, tags: tuple):
     contests_df, problems_df, tags_df, submissions_df, rating_hist_df, user_row = (
         _load_dataframes_cached(handle, sync_marker)
@@ -240,7 +230,7 @@ def _compute_recommendations(handle: str, sync_marker: int, recent_ids: tuple, t
     )
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, max_entries=64)
 def _compute_contest_history(handle: str, sync_marker: int, contest_ids: tuple):
     contests_df, problems_df, tags_df, submissions_df, rating_hist_df, user_row = (
         _load_dataframes_cached(handle, sync_marker)
@@ -270,7 +260,7 @@ def _display_recommendations_table(df: pd.DataFrame):
             }
         ),
         hide_index=True,
-        use_container_width=True,
+        width="stretch",
         column_config={"url": st.column_config.LinkColumn("Link", display_text="Open")},
     )
 
@@ -303,7 +293,7 @@ def main():
     auto_load = bool(cli_args.handle) and not st.session_state.data_loaded
 
     if go_clicked or auto_load:
-        handle = handle_input.strip()
+        handle = handle_input.strip().lower()
         if not handle:
             st.warning("Enter a Codeforces handle.")
             st.stop()
@@ -314,28 +304,27 @@ def main():
             )
             st.stop()
 
-        init_db()
         client = CFClient()
         try:
-            with get_connection() as conn:
-                with st.spinner("Fetching contest list and problemset..."):
-                    sync_global_data(conn, client, force=(go_clicked or cli_args.refresh))
-                backfill_progress = st.empty()
+            init_db()
+            force = go_clicked or cli_args.refresh
+            with st.spinner("Fetching contest list and problemset..."):
+                global_fresh = sync_global_data(client, force=force)
+            backfill_progress = st.empty()
 
-                def _update_backfill_progress(done: int, total: int) -> None:
-                    if total:
-                        backfill_progress.progress(
-                            done / total,
-                            text=f"Backfilling problem lists for older contests ({done}/{total})...",
-                        )
+            def _update_backfill_progress(done: int, total: int) -> None:
+                backfill_progress.progress(
+                    done / total,
+                    text=f"Backfilling problem lists for older contests ({done}/{total})...",
+                )
 
-                with st.spinner(f"Fetching submissions for {handle}..."):
-                    sync_user_data(
-                        conn, client, handle,
-                        force=(go_clicked or cli_args.refresh),
-                        backfill_progress_callback=_update_backfill_progress,
-                    )
-                backfill_progress.empty()
+            with st.spinner(f"Fetching submissions for {handle}..."):
+                user_fresh, backfill_complete = sync_user_data(
+                    client, handle, force=force,
+                    backfill_progress_callback=_update_backfill_progress,
+                )
+            backfill_progress.empty()
+            st.session_state.refresh_status = global_fresh, user_fresh, backfill_complete
             st.session_state.handle = handle
             st.session_state.data_loaded = True
         except InvalidHandleError:
@@ -361,7 +350,15 @@ def main():
         st.stop()
 
     handle = st.session_state.handle
-    sync_marker = get_cache_marker(handle)
+    if "refresh_status" in st.session_state:
+        global_fresh, user_fresh, backfill_complete = st.session_state.refresh_status
+        if not global_fresh:
+            st.warning("Some contest or problemset data could not be refreshed; available data may be stale or incomplete.")
+        if not user_fresh:
+            st.warning("Couldn't refresh submissions or rating data; using the last saved data.")
+        if not backfill_complete:
+            st.warning("Some contest problem lists couldn't be fetched and will be retried later.")
+    sync_marker = get_cache_marker()
     contests_df, problems_df, tags_df, submissions_df, rating_hist_df, user_row = (
         _load_dataframes_cached(handle, sync_marker)
     )
@@ -383,7 +380,7 @@ def main():
     # history table, which shows the user's full all-time history.
     recent_ids = participated_sorted[:MAX_RECENT_CONTESTS]
 
-    ranking, raw_counts = _compute_function4(handle, sync_marker, tuple(recent_ids), current_rating)
+    ranking, raw_counts = _compute_tag_strength(handle, sync_marker, tuple(recent_ids), current_rating)
 
     with get_connection() as conn:
         _active_session_banner = sessions_db.get_active_session(conn, handle)
@@ -449,7 +446,7 @@ def main():
                         columns={"tag": "Tag", "red_count": "Failed / missed"}
                     ),
                     hide_index=True,
-                    use_container_width=True,
+                    width="stretch",
                 )
                 st.markdown("**Problems to try**")
                 top3_tags = tuple(top3["tag"].tolist())
@@ -465,7 +462,7 @@ def main():
         st.divider()
 
         st.markdown("**Next virtual contest to try**")
-        summary_suggestions = _compute_function2(handle, sync_marker, current_rating)
+        summary_suggestions = _compute_virtual_contests(handle, sync_marker, current_rating)
         if not summary_suggestions.empty:
             top_contest = summary_suggestions.iloc[0]
             st.write(f"Contest {top_contest['contest_id']}: {top_contest['name']} — not yet attempted.")
@@ -487,7 +484,7 @@ def main():
                 color_discrete_sequence=[COLORS["rating"]],
             )
             fig_trend.update_layout(xaxis_title="Date", yaxis_title="Rating", height=300)
-            st.plotly_chart(fig_trend, use_container_width=True)
+            st.plotly_chart(fig_trend, width="stretch")
         else:
             st.write("No rating history yet -- compete in a rated contest to start building one.")
 
@@ -519,7 +516,7 @@ def main():
                         }
                     ),
                     hide_index=True,
-                    use_container_width=True,
+                    width="stretch",
                     column_config={
                         "Link": st.column_config.LinkColumn("Link", display_text="Open"),
                         "Completion": st.column_config.ProgressColumn(
@@ -533,7 +530,7 @@ def main():
         st.divider()
 
         st.subheader("Virtual contest suggestions")
-        suggestions = _compute_function2(handle, sync_marker, current_rating)
+        suggestions = _compute_virtual_contests(handle, sync_marker, current_rating)
         if not suggestions.empty:
             display_df = suggestions.copy()
             display_df["Date"] = pd.to_datetime(display_df["start_time"], unit="s").dt.strftime("%d %b %Y")
@@ -546,7 +543,7 @@ def main():
             st.dataframe(
                 display_df,
                 hide_index=True,
-                use_container_width=True,
+                width="stretch",
                 column_config={
                     "Link": st.column_config.LinkColumn("Link", display_text="Open"),
                 },
@@ -577,13 +574,13 @@ def main():
                     color_discrete_sequence=[COLORS["failed"]],
                 )
                 fig_weak.update_layout(xaxis_title="Tag", yaxis_title="Count")
-                st.plotly_chart(fig_weak, use_container_width=True)
+                st.plotly_chart(fig_weak, width="stretch")
             else:
                 st.write("No weaknesses found -- nice work. Keep competing to keep this fresh.")
         with colB:
             st.dataframe(
                 weak_tags_df.rename(columns={"tag": "Tag", "red_count": "Failed"}),
-                hide_index=True, use_container_width=True,
+                hide_index=True, width="stretch",
             )
 
         st.markdown("**Recommended problems**")
@@ -597,7 +594,7 @@ def main():
     # ======================================================================
     with tab_tag_overview:
         st.subheader("Overall solved count per tag")
-        tag_counts = _compute_function3a(handle, sync_marker)
+        tag_counts = _compute_tag_solves(handle, sync_marker)
         col3, col4 = st.columns([2, 1])
         with col3:
             if not tag_counts.empty:
@@ -606,13 +603,13 @@ def main():
                     color_discrete_sequence=[COLORS["solved"]],
                 )
                 fig3a.update_layout(xaxis_title="Tag", yaxis_title="Count")
-                st.plotly_chart(fig3a, use_container_width=True)
+                st.plotly_chart(fig3a, width="stretch")
             else:
                 st.write("No solved problems yet. Solve a few on Codeforces, then click Load / Refresh.")
         with col4:
             st.dataframe(
                 tag_counts.rename(columns={"tag": "Tag", "count": "Count"}),
-                hide_index=True, use_container_width=True,
+                hide_index=True, width="stretch",
             )
 
         st.divider()
@@ -636,13 +633,13 @@ def main():
                     color_discrete_sequence=[COLORS["failed"]],
                 )
                 fig_failed.update_layout(xaxis_title="Tag", yaxis_title="Count")
-                st.plotly_chart(fig_failed, use_container_width=True)
+                st.plotly_chart(fig_failed, width="stretch")
             else:
                 st.write("No failed/missed problems -- nice work.")
         with col6:
             st.dataframe(
                 failed_counts_df.rename(columns={"tag": "Tag", "red_count": "Failed"}),
-                hide_index=True, use_container_width=True,
+                hide_index=True, width="stretch",
             )
 
         st.divider()
@@ -683,12 +680,12 @@ def main():
                 barmode="stack", title="Strong / weak tags (raw problem counts)",
                 xaxis_title="Tag", yaxis_title="Count",
             )
-            st.plotly_chart(fig4_raw, use_container_width=True)
+            st.plotly_chart(fig4_raw, width="stretch")
             st.dataframe(
                 raw_counts_sorted.rename(
                     columns={"tag": "Tag", "green_count": "Solved", "red_count": "Failed"}
                 ),
-                hide_index=True, use_container_width=True,
+                hide_index=True, width="stretch",
             )
         else:
             st.write("Not enough data yet -- participate in a few contests and check back.")
@@ -723,12 +720,12 @@ same middle weight of `{round(SIGMOID_W_MIN + (SIGMOID_W_MAX - SIGMOID_W_MIN) * 
                 xaxis_title="Tag", yaxis_title="Weight (failed shown as negative)",
             )
             fig4.add_hline(y=0, line_color="black", line_width=1)
-            st.plotly_chart(fig4, use_container_width=True)
+            st.plotly_chart(fig4, width="stretch")
             st.dataframe(
                 ranking_sorted.rename(
                     columns={"tag": "Tag", "green_weight": "Solved (Weight)", "red_weight": "Failed (Weight)"}
                 ),
-                hide_index=True, use_container_width=True,
+                hide_index=True, width="stretch",
             )
         else:
             st.write("Not enough data yet to rank tags -- participate in a few contests and check back.")
@@ -778,12 +775,12 @@ same middle weight of `{round(SIGMOID_W_MIN + (SIGMOID_W_MAX - SIGMOID_W_MIN) * 
                 color_discrete_sequence=[COLORS["solved"]],
             )
             fig_band.update_layout(xaxis_title="Tag", yaxis_title="Problem count")
-            st.plotly_chart(fig_band, use_container_width=True)
+            st.plotly_chart(fig_band, width="stretch")
             st.dataframe(
                 band_view[["tag", "tag_count", "pct_of_band"]].rename(
                     columns={"tag": "Tag", "tag_count": "Count", "pct_of_band": "% of tier"}
                 ),
-                hide_index=True, use_container_width=True,
+                hide_index=True, width="stretch",
             )
 
     # ======================================================================
@@ -794,10 +791,8 @@ same middle weight of `{round(SIGMOID_W_MIN + (SIGMOID_W_MAX - SIGMOID_W_MIN) * 
         with st.expander("What does this chart show?"):
             st.markdown(
                 """
-Each **elo bucket** is a rating range around your own current rating --
-problems get grouped into buckets based on how far their rating is from
-yours, so you can see whether a tag trips you up specifically at your
-level or across the board.
+Each **elo bucket** groups problems by their absolute Codeforces rating.
+Compare buckets to see where a tag trips you up.
 
 Within each bucket, one bar per selected tag is stacked into four
 categories:
@@ -814,7 +809,7 @@ categories:
             "Tags", all_tags, default=all_tags[:1] if all_tags else [], key="deep_dive_tags"
         )
         if selected_tags:
-            breakdown = _compute_function3b(handle, sync_marker, tuple(selected_tags), tuple(recent_ids))
+            breakdown = _compute_tag_difficulty(handle, sync_marker, tuple(selected_tags), tuple(recent_ids))
             if not breakdown.empty:
                 # Full grid of every (bucket, tag) combo actually present, sorted so buckets
                 # increase left-to-right and tags are grouped together within each bucket.
@@ -847,7 +842,7 @@ categories:
                     xaxis_title="Elo bucket / tag",
                     yaxis_title="Count",
                 )
-                st.plotly_chart(fig, use_container_width=True)
+                st.plotly_chart(fig, width="stretch")
 
                 st.markdown("**Recommended problems for the selected tag(s)**")
                 elo_recs = _compute_recommendations(handle, sync_marker, tuple(recent_ids), tuple(selected_tags))
@@ -916,7 +911,7 @@ categories:
                                 )
                             st.rerun()
                 elif add_mode == "Virtual contest suggestions":
-                    vc = _compute_function2(handle, sync_marker, current_rating)
+                    vc = _compute_virtual_contests(handle, sync_marker, current_rating)
                     if vc.empty:
                         st.write("No virtual contest suggestions available right now.")
                     else:
@@ -1018,6 +1013,7 @@ categories:
     with tab_prev_sessions:
         with get_connection() as conn:
             history_df = sessions_db.get_session_history(conn, handle)
+            past_attempts_by_session = sessions_db.get_past_session_attempts(conn, handle).groupby("session_id")
 
         if history_df.empty:
             st.write("No past sessions yet -- finish one in the Practice Session tab and it'll show up here.")
@@ -1026,14 +1022,12 @@ categories:
                 started = pd.to_datetime(srow["started_at"], unit="s")
                 ended = pd.to_datetime(srow["ended_at"], unit="s")
                 with st.expander(f"{started.strftime('%Y-%m-%d %H:%M')}  ({ended - started})"):
-                    with get_connection() as conn:
-                        past_attempts = sessions_db.get_session_attempts(conn, int(srow["id"]))
                     if srow["notes"]:
                         st.write(srow["notes"])
-                    if past_attempts.empty:
+                    if srow["id"] not in past_attempts_by_session.groups:
                         st.caption("No problems logged in this session.")
                     else:
-                        display_df = past_attempts.copy()
+                        display_df = past_attempts_by_session.get_group(srow["id"]).copy()
                         display_df["Problem"] = display_df["contest_id"].astype(str) + display_df["problem_index"]
                         display_df["Time"] = display_df["active_seconds"].apply(sessions_db.format_duration)
                         st.dataframe(
@@ -1045,7 +1039,7 @@ categories:
                                 }
                             ),
                             hide_index=True,
-                            use_container_width=True,
+                            width="stretch",
                         )
 
     # ======================================================================

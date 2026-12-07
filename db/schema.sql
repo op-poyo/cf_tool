@@ -59,6 +59,15 @@ CREATE INDEX IF NOT EXISTS idx_submissions_handle_problem
 CREATE INDEX IF NOT EXISTS idx_submissions_handle_time
     ON submissions (handle, creation_time);
 
+CREATE INDEX IF NOT EXISTS idx_submissions_handle_nocase
+    ON submissions (handle COLLATE NOCASE);
+
+CREATE TABLE IF NOT EXISTS submission_handles (
+    handle        TEXT NOT NULL COLLATE NOCASE,
+    submission_id INTEGER NOT NULL REFERENCES submissions (submission_id),
+    PRIMARY KEY (handle, submission_id)
+);
+
 -- Tracks freshness of cached data.
 -- key examples: 'global:contest_list', 'global:problemset', 'user:<handle>'
 CREATE TABLE IF NOT EXISTS cache_meta (
@@ -79,6 +88,9 @@ CREATE TABLE IF NOT EXISTS sessions (
 
 CREATE INDEX IF NOT EXISTS idx_sessions_handle
     ON sessions (handle, started_at);
+
+CREATE INDEX IF NOT EXISTS idx_sessions_handle_nocase
+    ON sessions (handle COLLATE NOCASE, started_at);
 
 CREATE TABLE IF NOT EXISTS session_attempts (
     id                INTEGER PRIMARY KEY AUTOINCREMENT,
