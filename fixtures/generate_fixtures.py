@@ -5,11 +5,11 @@ instead of live API responses. No network access needed.
 
 Covers, on purpose:
   - a Div 3 contest with very high problem ratings the user never
-    touched (must still be suggested by Function 2, division override)
+    touched (must still be suggested by virtual contest suggestions, division override)
   - a contest with an unrated problem mixed in (must be fully excluded
-    from Function 2)
+    from virtual contest suggestions)
   - a contest whose first 3 problems are too far above the user's
-    rating and isn't Div 3/4 (must be excluded from Function 2)
+    rating and isn't Div 3/4 (must be excluded from virtual contest suggestions)
   - a normal eligible never-touched contest (must be suggested)
   - a BEFORE-phase (upcoming) contest (must be excluded everywhere)
   - a mix of first-attempt solves, later-attempt solves, attempted-
@@ -57,7 +57,7 @@ PROBLEMS = [
     {"contestId": 2, "index": "B", "name": "Less Trivial", "rating": 3200, "tags": ["graphs"]},
     {"contestId": 2, "index": "C", "name": "Not Trivial", "rating": 3400, "tags": ["strings"]},
 
-    # Contest 3 -- has one unrated problem -> whole contest excluded from Function 2
+    # Contest 3 -- has one unrated problem -> whole contest excluded from virtual contest suggestions
     {"contestId": 3, "index": "A", "name": "Warmup", "rating": 1000, "tags": ["implementation"]},
     {"contestId": 3, "index": "B", "name": "Subsequence", "rating": 1400, "tags": ["dp"]},
     {"contestId": 3, "index": "C", "name": "Big Jump", "rating": 2600, "tags": ["math"]},

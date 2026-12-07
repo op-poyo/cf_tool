@@ -1,4 +1,4 @@
-"""Function 1: for a user's recent contests, find problems they *should*
+"""For a user's recent contests, find problems they *should*
 plausibly have solved (rating <= their rating at that contest + 400) but
 didn't -- and were never solved later either (upsolves don't count as a
 weakness). Aggregate tags on those problems to surface weak topics.

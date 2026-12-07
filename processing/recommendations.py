@@ -6,9 +6,9 @@
        - "attempted + failed": attempted at least once anywhere
          (including gym/practice), never solved. No recency restriction.
        - "should've done in contest": NEVER attempted, but within
-         Function 1's +400 fairness range in one of the last N contests
+         weakness flagging's +400 fairness range in one of the last N contests
          the user actually participated in. Reuses flag_weak_problems so
-         the definition can never drift from Function 1's own.
+         the definition can never drift from weakness flagging's own.
      Sorted lowest-to-highest rating. Accepts a LIST of tags: empty/None
      means no tag filter (show everything); one or more tags means
      UNION -- a problem shows up if it has ANY of the selected tags.
@@ -33,7 +33,7 @@ from urllib.parse import quote
 
 import pandas as pd
 
-from .function1 import flag_weak_problems
+from .weak_problems import flag_weak_problems
 
 STATUS_ATTEMPTED_FAILED = "attempted + failed"
 STATUS_SHOULD_HAVE_DONE = "not done in contest"

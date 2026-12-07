@@ -1,7 +1,7 @@
-"""Function 3: tag analytics.
+"""Solved problem counts by tag.
 
 Chart A here: overall solved-problem count per tag. Chart B (elo-bucketed
-stacked bars) is a separate, more involved piece -- see function3b.py.
+stacked bars) is a separate, more involved piece -- see tag_difficulty.py.
 """
 
 import pandas as pd

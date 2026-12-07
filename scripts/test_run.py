@@ -1,13 +1,8 @@
-"""Minimal driver for a full pipeline test run: loads the synthetic
-fixture data into a fresh SQLite DB, builds the DataFrames each function
-expects, runs all four functions, and prints the results.
-
-This is a sanity-check tool, not the real CLI/dashboard -- it exists so
-we can validate the pipeline's output shape before building presentation.
-"""
+"""Run the processing pipeline against synthetic data and check key outputs."""
 
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
@@ -16,16 +11,13 @@ import pandas as pd
 from db.database import init_db, get_connection
 from fixtures.generate_fixtures import load as load_fixtures, HANDLE, CURRENT_RATING
 from processing.derivations import participated_contest_ids
-from processing.function1 import flag_weak_problems, weak_topics_summary
-from processing.function2 import suggest_virtual_contests
-from processing.function3a import solved_count_by_tag
-from processing.function3b import tag_elo_breakdown
-from processing.function4 import strong_weak_tag_ranking, strong_weak_tag_counts
+from processing.weak_problems import flag_weak_problems, weak_topics_summary
+from processing.virtual_contests import suggest_virtual_contests
+from processing.tag_solves import solved_count_by_tag
+from processing.tag_difficulty import tag_elo_breakdown
+from processing.tag_strength import strong_weak_tag_ranking, strong_weak_tag_counts
 from processing.recommendations import recommended_problems, problemset_browse_url
 from processing.contest_history import contest_history
-
-DB_PATH = Path(__file__).parent.parent / "test_run.db"
-
 
 def load_dataframes(conn):
     contests_df = pd.read_sql_query("SELECT * FROM contests", conn)
@@ -53,14 +45,13 @@ def to_raw_rating_changes(rating_hist_df: pd.DataFrame) -> list[dict]:
 
 
 def main():
-    DB_PATH.unlink(missing_ok=True)
-    init_db(DB_PATH)
+    with TemporaryDirectory() as temp_dir:
+        db_path = Path(temp_dir) / "test_run.db"
+        init_db(db_path)
 
-    with get_connection(DB_PATH) as conn:
-        load_fixtures(conn, HANDLE)
-
-    with get_connection(DB_PATH) as conn:
-        contests_df, problems_df, tags_df, submissions_df, rating_hist_df = load_dataframes(conn)
+        with get_connection(db_path) as conn:
+            load_fixtures(conn, HANDLE)
+            contests_df, problems_df, tags_df, submissions_df, rating_hist_df = load_dataframes(conn)
 
     rating_changes = to_raw_rating_changes(rating_hist_df)
     handle_subs = submissions_df[submissions_df.handle == HANDLE]
@@ -76,6 +67,7 @@ def main():
         .id.tolist()
     )
     total_participated = len(participated_sorted)
+    assert participated_sorted == [5, 3, 1]
     MAX_RECENT_CONTESTS = 20
     recent_participated_ids = participated_sorted[:MAX_RECENT_CONTESTS]
 
@@ -101,6 +93,7 @@ def main():
     print("FUNCTION 2 -- virtual contest suggestions (current-rating-based)")
     print("=" * 60)
     suggestions = suggest_virtual_contests(contests_df, problems_df, submissions_df, HANDLE, CURRENT_RATING)
+    assert suggestions.contest_id.tolist() == [6, 2]
     print(suggestions if not suggestions.empty else "(none suggested)")
 
     print()
@@ -155,10 +148,12 @@ def main():
     print("=" * 60)
     print("RECOMMENDATIONS -- filtered to tag='greedy' (should surface a should've-done-in-contest row)")
     print("=" * 60)
-    print(recommended_problems(
+    greedy_recommendations = recommended_problems(
         problems_df, tags_df, handle_subs, rating_changes,
         recent_participated_ids, contest_start_times, tags=["greedy"],
-    ))
+    )
+    assert greedy_recommendations.problem_id.tolist() == ["5A"]
+    print(greedy_recommendations)
     print(problemset_browse_url(["greedy"], CURRENT_RATING, CURRENT_RATING + 250))
     print(problemset_browse_url([], CURRENT_RATING, CURRENT_RATING + 250))
 

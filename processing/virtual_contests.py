@@ -1,10 +1,10 @@
-"""Function 2: suggest past contests worth doing as a virtual contest --
+"""Suggest past contests worth doing as a virtual contest --
 fully rated, never attempted, and either Div 3/4 (always suggested) or
 with their first three problems (A-C) within +600 of the user's CURRENT
 rating. Deliberately uses current rating, not their rating at the time
 of the contest -- this is about whether the contest is a good fit for
 the user to attempt RIGHT NOW, not a historical fairness judgment (that
-distinction is what Function 1 is for).
+distinction matters for weakness flagging).
 """
 
 import re
@@ -21,10 +21,6 @@ def is_div_3_or_4(contest_name: str) -> bool:
     the naming convention ("Div. 3", "Division 4", etc.) is stable enough
     to rely on for this purpose."""
     return bool(_DIV_3_4_PATTERN.search(contest_name or ""))
-
-
-def _is_fully_rated(contest_problems: pd.DataFrame) -> bool:
-    return len(contest_problems) > 0 and contest_problems["rating"].notna().all()
 
 
 def _meets_rating_check(contest_problems: pd.DataFrame, user_rating: int) -> bool:
@@ -46,15 +42,16 @@ def suggest_virtual_contests(
     attempted_contest_ids = set(
         submissions_df.loc[submissions_df.handle == handle, "contest_id"].dropna().unique()
     )
+    problems_by_contest = problems_df.groupby("contest_id")
 
     suggestions = []
     for _, contest in finished.iterrows():
         contest_id = contest["id"]
-        if contest_id in attempted_contest_ids:
+        if contest_id in attempted_contest_ids or contest_id not in problems_by_contest.groups:
             continue
 
-        contest_problems = problems_df[problems_df.contest_id == contest_id]
-        if not _is_fully_rated(contest_problems):
+        contest_problems = problems_by_contest.get_group(contest_id)
+        if not contest_problems["rating"].notna().all():
             continue
 
         if is_div_3_or_4(contest["name"]):
